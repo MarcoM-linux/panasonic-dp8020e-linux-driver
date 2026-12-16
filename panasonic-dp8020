@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+import sys, os, struct, subprocess, tempfile, glob
+from PIL import Image
+
+def parse_options(opt_str):
+    opts = {}
+    for token in opt_str.split():
+        if "=" in token:
+            k, v = token.split("=", 1)
+            opts[k] = v
+        else:
+            opts[token] = "True"
+    return opts
+
+def main():
+    if len(sys.argv) < 6:
+        sys.exit(1)
+
+    job_id, user, title, copies, options_str = sys.argv[1:6]
+    pdf_file = sys.argv[6] if len(sys.argv) > 6 else None
+    opts = parse_options(options_str)
+
+    # 1. Formato carta: A3 solo se richiesto esplicitamente, altrimenti A4
+    page_size = (opts.get("PageSize", "") + " " + opts.get("media", "")).upper()
+    if "A3" in page_size or "297X420" in page_size:
+        paper_code = 0x13
+        pjl_paper = "A3"
+        base_w, base_h = 6848, 9600
+    elif "A5" in page_size or "148X210" in page_size:
+        paper_code = 0x15
+        pjl_paper = "A5"
+        base_w, base_h = 3456, 4864
+    else:
+        paper_code = 0x14
+        pjl_paper = "A4"
+        base_w, base_h = 4800, 6848
+
+    # 2. Risoluzione (600dpi default, 400dpi veloce)
+    res_opt = opts.get("Resolution", "600dpi")
+    if "400" in res_opt:
+        dpi = 400
+        res_bytes = b"\x90\x01"
+        W = (int(base_w * 400 / 600) // 128) * 128
+        H = (int(base_h * 400 / 600) // 128) * 128
+    else:
+        dpi = 600
+        res_bytes = b"\x58\x02"
+        W, H = base_w, base_h
+
+    # 3. Fronte/Retro (Duplex su comando 'u' = 0x75)
+    duplex_opt = opts.get("Duplex", "None")
+    if duplex_opt == "DuplexNoTumble":
+        duplex_code = 0x01
+        pjl_duplex = b"@PJL SET DUPLEX=ON\r\n@PJL SET BINDING=LONGEDGE\r\n"
+    elif duplex_opt == "DuplexTumble":
+        duplex_code = 0x02
+        pjl_duplex = b"@PJL SET DUPLEX=ON\r\n@PJL SET BINDING=SHORTEDGE\r\n"
+    else:
+        duplex_code = 0x00
+        pjl_duplex = b"@PJL SET DUPLEX=OFF\r\n"
+
+    # 4. Cassetto carta (Auto = 0x80 default)
+    slot_opt = opts.get("InputSlot", "Auto")
+    slot_map = {"Auto": 0x80, "Tray1": 0x01, "Tray2": 0x02, "Tray3": 0x03, "Manual": 0xFF}
+    tray_code = slot_map.get(slot_opt, 0x80)
+
+    try:
+        num_copies = max(1, min(99, int(copies)))
+    except ValueError:
+        num_copies = 1
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        if not pdf_file:
+            pdf_file = os.path.join(tmpdir, "input.pdf")
+            with open(pdf_file, "wb") as f:
+                f.write(sys.stdin.buffer.read())
+
+        prefix = os.path.join(tmpdir, "page")
+        subprocess.run(["pdftoppm", "-mono", "-r", str(dpi), pdf_file, prefix], check=True)
+
+        pages = sorted(glob.glob(prefix + "*.pbm"))
+        if not pages:
+            sys.exit(1)
+
+        out = sys.stdout.buffer
+        safe_title = title.replace('"', "'")[:40]
+        safe_user = user.replace('"', "'")[:20]
+
+        pjl_start = (
+            b'\x1b%-12345X@PJL COMMENT DriverVersion="2.00(2.00.062.c)"\n'
+            b'@PJL COMMENT OSVersion="Linux Mint CUPS"\n'
+            b'@PJL JOB NAME="' + safe_title.encode("latin1", "ignore") + b'"\r\n'
+            b'@PJL JOB OWNER="' + safe_user.encode("latin1", "ignore") + b'"\r\n'
+            b'@PJL SET PAPER=' + pjl_paper.encode("ascii") + b'\r\n'
+            + pjl_duplex +
+            b'@PJL SET LOG_BOOKLET=OFF\r\n'
+            b'@PJL SET LOG_NUP=1\r\n'
+            b'@PJL ENTER LANGUAGE=GDI\r\n'
+            b'\x1b\x27\x31'
+            b'\x1b\x02\x00\x63' + bytes([num_copies]) +
+            b'\x1b\x02\x00\x6a\x10'
+            b'\x1b\x02\x00\x64\x04'
+            b'\x1b\x02\x00\x46\x00'
+            b'\x1b\x02\x00\x75' + bytes([duplex_code]) +
+            b'\x1b\x02\x00\x76\x00'
+            b'\x1b\x02\x00\x6c' + bytes([tray_code]) +
+            b'\x1b\x03\x00\x61' + res_bytes +
+            b'\x1b\x03\x00\x62' + res_bytes +
+            b'\x1b\x02\x00\x6d\x01'
+            b'\x1b\x02\x00\x4d\x00'
+            b'\x1b\x02\x00\x6b' + bytes([paper_code]) +
+            b'\x1b\x02\x00\x45\x01'
+            b'\x1b\x01\x00\x43'
+        )
+        out.write(pjl_start)
+
+        CHUNK = 2048
+        dim_bytes = struct.pack('<HH', W, H)
+
+        for idx, pbm in enumerate(pages):
+            if idx > 0:
+                out.write(
+                    b'\x1b\x03\x00\x61' + res_bytes +
+                    b'\x1b\x03\x00\x62' + res_bytes +
+                    b'\x1b\x02\x00\x6d\x01'
+                    b'\x1b\x02\x00\x4d\x00'
+                    b'\x1b\x02\x00\x6b' + bytes([paper_code])
+                )
+
+            im = Image.open(pbm).convert("1")
+            if im.size != (W, H):
+                im.thumbnail((W, H), Image.NEAREST)
+                canvas = Image.new("1", (W, H), 1)
+                canvas.paste(im, (0, 0))
+                im = canvas
+            exact_pbm = pbm + ".exact.pbm"
+            im.save(exact_pbm)
+
+            jbg = pbm + ".jbg"
+            subprocess.run([
+                "pbmtojbg", "-d", "0", "-s", "128", "-m", "16", "-p", "8", "-o", "0",
+                exact_pbm, jbg
+            ], check=True)
+            with open(jbg, "rb") as f:
+                jb_data = f.read()
+
+            out.write(b'\x1b\x01\x00\x70\x1b\x05\x00\x67' + dim_bytes)
+
+            chunks = [jb_data[i:i+CHUNK] for i in range(0, len(jb_data), CHUNK)]
+            total = len(chunks)
+            for c_idx, chunk in enumerate(chunks):
+                if total == 1:
+                    flag = 0x03
+                elif c_idx == 0:
+                    flag = 0x02
+                elif c_idx == total - 1:
+                    flag = 0x01
+                else:
+                    flag = 0x00
+
+                payload = bytes([flag]) + chunk
+                block_len = 1 + len(payload)
+                out.write(b'\x1b' + struct.pack('<H', block_len) + b'h' + payload)
+
+            out.write(b'\x1b\x01\x00\x71')
+
+        pjl_end = (
+            b'\x1b\x01\x00\x44\x1b\x00\x00'
+            b'\x1b%-12345X@PJL EOJ="' + safe_title.encode("latin1", "ignore") + b'"\r\n'
+            b'\x1b%-12345X'
+        )
+        out.write(pjl_end)
+        out.flush()
+
+if __name__ == "__main__":
+    main()
