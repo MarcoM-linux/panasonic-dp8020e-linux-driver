@@ -20,7 +20,7 @@ def main():
     pdf_file = sys.argv[6] if len(sys.argv) > 6 else None
     opts = parse_options(options_str)
 
-    # 1. Formato carta: A3 solo se richiesto esplicitamente, altrimenti A4
+    # 1. Formato carta
     page_size = (opts.get("PageSize", "") + " " + opts.get("media", "")).upper()
     if "A3" in page_size or "297X420" in page_size:
         paper_code = 0x13
@@ -35,7 +35,7 @@ def main():
         pjl_paper = "A4"
         base_w, base_h = 4800, 6848
 
-    # 2. Risoluzione (600dpi default, 400dpi veloce)
+    # 2. Risoluzione
     res_opt = opts.get("Resolution", "600dpi")
     if "400" in res_opt:
         dpi = 400
@@ -59,7 +59,7 @@ def main():
         duplex_code = 0x00
         pjl_duplex = b"@PJL SET DUPLEX=OFF\r\n"
 
-    # 4. Cassetto carta (Auto = 0x80 default)
+    # 4. Cassetto carta
     slot_opt = opts.get("InputSlot", "Auto")
     slot_map = {"Auto": 0x80, "Tray1": 0x01, "Tray2": 0x02, "Tray3": 0x03, "Manual": 0xFF}
     tray_code = slot_map.get(slot_opt, 0x80)
@@ -76,6 +76,7 @@ def main():
                 f.write(sys.stdin.buffer.read())
 
         prefix = os.path.join(tmpdir, "page")
+        # Usa -mono di Poppler che mantiene tutti i retini grigi e i colori dell'F24
         subprocess.run(["pdftoppm", "-mono", "-r", str(dpi), pdf_file, prefix], check=True)
 
         pages = sorted(glob.glob(prefix + "*.pbm"))
@@ -117,6 +118,11 @@ def main():
         CHUNK = 2048
         dim_bytes = struct.pack('<HH', W, H)
 
+        margin_x = int(120 * dpi / 600)
+        margin_y = int(120 * dpi / 600)
+        usable_w = W - (margin_x * 2)
+        usable_h = H - (margin_y * 2)
+
         for idx, pbm in enumerate(pages):
             if idx > 0:
                 out.write(
@@ -128,13 +134,14 @@ def main():
                 )
 
             im = Image.open(pbm).convert("1")
-            if im.size != (W, H):
-                im.thumbnail((W, H), Image.NEAREST)
-                canvas = Image.new("1", (W, H), 1)
-                canvas.paste(im, (0, 0))
-                im = canvas
+            im.thumbnail((usable_w, usable_h), Image.NEAREST)
+            canvas = Image.new("1", (W, H), 1)
+            offset_x = margin_x + (usable_w - im.width) // 2
+            offset_y = margin_y + (usable_h - im.height) // 2
+            canvas.paste(im, (offset_x, offset_y))
+
             exact_pbm = pbm + ".exact.pbm"
-            im.save(exact_pbm)
+            canvas.save(exact_pbm)
 
             jbg = pbm + ".jbg"
             subprocess.run([
